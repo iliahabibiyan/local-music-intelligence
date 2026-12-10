@@ -1,0 +1,40 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local databases & runtime data (never commit personal library DB)
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Audio files (keep personal music out of version control)
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.ogg
+*.aac
+*.opus
+*.wma
+
+# Environment variables & local secrets/configs
+.env
+.env.local
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
