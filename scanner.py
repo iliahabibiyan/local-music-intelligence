@@ -1,12 +1,13 @@
-from datetime import datetime, timezone
 import hashlib
-from pathlib import Path
+import os
 import re
 import unicodedata
+from pathlib import Path
 
-from mutagen import File as MutagenFile, MutagenError
+from mutagen import File as MutagenFile
+from mutagen import MutagenError
 
-from models import Song
+from models import Song, utc_now
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({
     ".mp3",
@@ -21,19 +22,25 @@ ID3V1_GENRE_PREFIX = re.compile(r"^\(\d+\)\s*")
 
 
 def find_music_files(folder: Path) -> list[Path]:
-    """Single-pass recursive scan returning deterministic, resolved audio paths."""
-    if not folder.exists():
-        raise FileNotFoundError(f"Music folder not found: {folder}")
-    if not folder.is_dir():
-        raise NotADirectoryError(f"Path is not a directory: {folder}")
+    """Don't silently treat an inaccessible subtree as a set of deleted files."""
+    root = folder.expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise NotADirectoryError(f"Path is not a directory: {root}")
 
-    files = [
-        p.resolve()
-        for p in folder.rglob("*")
-        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
-    ]
-    files.sort()
-    return files
+    files: list[Path] = []
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                # Keep one real path per file; do not follow links outside the library.
+                if entry.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                elif path.suffix.lower() in SUPPORTED_EXTENSIONS and entry.is_file(follow_symlinks=False):
+                    files.append(path)
+    return sorted(files)
 
 
 def compute_file_hash(file_path: Path, chunk_size: int = 65536) -> str:
@@ -63,15 +70,27 @@ def normalize_genre(value: str | None) -> str | None:
     return cleaned if cleaned else None
 
 
+# WAV and some other readers expose ID3 frames even with easy=True.
+ID3_KEYS = {
+    "title": "TIT2", "artist": "TPE1", "album": "TALB", "genre": "TCON",
+    "date": "TDRC", "originaldate": "TDOR", "year": "TYER",
+}
+
+
 def _extract_raw_tag(audio, key: str) -> str | None:
-    """Safely extract the first non-empty tag value across EasyID3/FLAC/MP4/WAV."""
+    """Extract the first non-empty tag across EasyID3/FLAC/MP4/WAV."""
     tags = getattr(audio, "tags", None)
-    if not tags or key not in tags:
+    if not tags:
         return None
-    raw = tags[key]
-    if isinstance(raw, list):
-        return str(raw[0]) if raw else None
-    return str(raw) if raw is not None else None
+    raw = tags.get(key)
+    if raw is None and key in ID3_KEYS:
+        raw = tags.get(ID3_KEYS[key])
+    raw = getattr(raw, "text", raw)
+    values = raw if isinstance(raw, (list, tuple)) else [raw]
+    for value in values:
+        if value is not None and str(value).strip():
+            return str(value)
+    return None
 
 
 def extract_year(audio) -> int | None:
@@ -111,7 +130,7 @@ def read_metadata(
         duration = round(length) if length is not None else None
 
         audio_format = file_path.suffix.lower().lstrip(".")
-        scan_time = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        scan_time = utc_now()
 
         return Song(
             path=file_path,
@@ -127,5 +146,15 @@ def read_metadata(
             mtime_ns=mtime_ns,
             scan_time=scan_time,
         )
-    except (MutagenError, OSError, ValueError):
+    except MutagenError as exc:
+        # Mutagen wraps I/O failures (sometimes more than once). They must
+        # cancel sync, unlike malformed tags that can be retried next time.
+        error = exc
+        while isinstance(error, MutagenError):
+            inner = error.args[0] if error.args else None
+            error = inner if isinstance(inner, BaseException) else error.__cause__ or error.__context__
+        if isinstance(error, OSError):
+            raise error from exc
+        return None
+    except (ValueError, OverflowError):
         return None
